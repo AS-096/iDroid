@@ -1,0 +1,780 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AS-096 <82575215+AS-096@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:52:23 +0800
+Subject: [PATCH] Runtime: keep safe Vulkan fallbacks below the full floor
+
+Make subgroup emulation, robust image guards, and predicated fragment discard available when their Vulkan features are absent. Treat Bresenham line rasterization and pipeline compile control as optional, but refuse only line pipelines or heavy kernels whose exact behavior and compile safety cannot be guaranteed.
+
+Update the runtime-floor profile, documentation, and focused regression tests.
+
+Upstream-Status: Pending
+
+Signed-off-by: AS-096 <82575215+AS-096@users.noreply.github.com>
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+Signed-off-by: AS-096 <82575215+AS-096@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  33 +++---
+ crates/metal2vulkan-runtime/src/device.rs     |  11 ++
+ crates/metal2vulkan-runtime/src/error.rs      |  14 +++
+ .../metal2vulkan-runtime/src/error/basis.rs   |   1 +
+ crates/metal2vulkan-runtime/src/floor.rs      |  43 +++----
+ crates/metal2vulkan-runtime/src/render.rs     |  18 ++-
+ crates/metal2vulkan-runtime/src/stage.rs      |  15 ++-
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 111 +++++++++++-------
+ .../metal2vulkan-runtime/src/tests/render.rs  |   9 ++
+ .../metal2vulkan-runtime/src/tests/stage.rs   |  13 ++
+ .../profiles/runtime-floor.json               |  13 +-
+ .../regen_device_profiles.py                  |  10 +-
+ 12 files changed, 186 insertions(+), 105 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 87bda7da2f0eed9528a864a737990e26849c8345..3d643e7baa876450a6f9aac43fe768347b5992f1 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7728,7 +7728,8 @@ cache is answered compile-required on both.
+   culled by the device's own rule (its `pointClippingBehavior` and the driver's handling of the
+   viewport), as Metal states no rule for it (docs/API.md, section 10).
+ - A line is drawn by Bresenham's rule, which is Metal's: the pixels whose diamond the line exits
+-  (`bresenhamLines`, Floor). The line class's `VkPipeline` chains
++  (`bresenhamLines`, where supported); otherwise the pipeline is refused. The line class's
++  `VkPipeline` chains
+   `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`, except for a state that enables alpha to coverage or
+   alpha to one, which Vulkan's Bresenham mode does not take: its lines are drawn by the device's
+   default rule, the rectangle of the line's width on a device whose `strictLines` is set. Either
+@@ -10099,8 +10100,10 @@ two of them flushes it: a draw took about 490 ns more on a Radeon RX 7900 XTX wi
+ 
+ ## Floor
+ 
+-The runtime requires Vulkan 1.3 and every extension, feature, limit, queue family and memory type
+-below, of the instance and of every device. `PhysicalDevice::check` decides for one physical
++The runtime requires Vulkan 1.3 and every required extension, feature, limit, queue family and
++memory type below, of the instance and of every device. Features with a translator fallback are
++enabled only where reported; a missing optional feature does not imply that every shader using its
++semantics is supported. `PhysicalDevice::check` decides for one physical
+ device, with no unsafe call: it returns what the device offers above the floor
+ (`floor::Capabilities`), or `floor::BelowFloor`, a typed refusal that names every item the device
+ lacks (`floor::Missing`: the version, an extension, a feature, a limit, the queue family, a
+@@ -10112,11 +10115,11 @@ alone do not promise it). A device that does not is refused with `Error::BelowFl
+ `Missing::SetLayout`.
+ 
+ On macOS the driver that meets the floor is Mesa's Vulkan driver for Apple GPUs (KosmicKrisp):
+-Mesa 26.3.1 on an Apple M3 Max offers every item, `nullDescriptor` and both set layouts among them,
+-`VK_EXT_line_rasterization`'s `bresenhamLines` too, and the conformance suite's rt side runs on
+-it. A consumer ships it and loads it through `Instance::with_drivers`. MoltenVK is below the floor:
+-it reports no `nullDescriptor`, and its `vkGetDescriptorSetLayoutSupport`, which answers by a count
+-of descriptors alone, refuses set 1 (`Missing::SetLayout`; MoltenVK 1.4.2).
++Mesa 26.3.1 on an Apple M3 Max offers every required item, `nullDescriptor` and both set layouts
++among them, plus optional `VK_EXT_line_rasterization`'s `bresenhamLines`; the conformance suite's
++rt side runs on it. A consumer ships it and loads it through `Instance::with_drivers`. MoltenVK is
++below the floor: it reports no `nullDescriptor`, and its `vkGetDescriptorSetLayoutSupport`, which
++answers by a count of descriptors alone, refuses set 1 (`Missing::SetLayout`; MoltenVK 1.4.2).
+ 
+ ### Extensions
+ 
+@@ -10129,7 +10132,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device |
+ | `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
+ | `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
+-| `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
++| `VK_EXT_line_rasterization` | device, where listed | Bresenham lines; a line pipeline is refused if the device does not report `bresenhamLines` |
+ | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
+ | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
+ | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
+@@ -10200,12 +10203,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `uniformBufferStandardLayout` | `VkPhysicalDeviceVulkan12Features` | uniform blocks in std430 layout |
+ | `vulkanMemoryModel` | `VkPhysicalDeviceVulkan12Features` | the translator's atomics and barriers |
+ | `vulkanMemoryModelDeviceScope` | `VkPhysicalDeviceVulkan12Features` | atomics and barriers of device scope |
+-| `subgroupSizeControl` | `VkPhysicalDeviceVulkan13Features` | a kernel's SIMD groups at Metal's width of 32, where the device lists compute in `requiredSubgroupSizeStages` |
+-| `computeFullSubgroups` | `VkPhysicalDeviceVulkan13Features` | a kernel's subgroups required full, so each SIMD group is one subgroup |
+-| `robustImageAccess` | `VkPhysicalDeviceVulkan13Features` | an image write or atomic out of range dropped and a read out of range zero, with no guard in the shader |
+ | `independentBlend` | `VkPhysicalDeviceFeatures` | each color attachment of a render pipeline blended by its own state, as Metal's are |
+ | `fragmentStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a fragment function's writes and atomics on device memory |
+-| `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | a line drawn by Metal's rule, the pixels whose diamond it exits (`VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`), where Vulkan's default rule is the device's own: the rectangle of the line's width on a device whose `strictLines` is set (lavapipe, NVIDIA's driver); Vulkan 1.4 requires it |
+ | `fullDrawIndexUint32` | `VkPhysicalDeviceFeatures` | an indexed draw's 32-bit indices past `2^24 - 1`; Vulkan 1.4 and Roadmap 2022 require it |
+ | `imageCubeArray` | `VkPhysicalDeviceFeatures` | a cube array texture and a view as one, a cube array image view; Vulkan 1.4 and Roadmap 2022 require it |
+ | `depthBiasClamp` | `VkPhysicalDeviceFeatures` | a depth bias's clamp (`set_depth_bias`), the device's own; Vulkan 1.4 and Roadmap 2022 require it |
+@@ -10219,7 +10218,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
+ | `shaderDrawParameters` | `VkPhysicalDeviceVulkan11Features` | a vertex function's `[[base_vertex]]` and `[[base_instance]]` as the draw's own `BaseVertex` and `BaseInstance`, and a post-tessellation vertex function's `[[base_instance]]` as the synthesized vertex stage's `BaseInstance`, which the control stage hands on, so no draw pushes its bases; Vulkan 1.1 requires it where the device lists `VK_KHR_shader_draw_parameters`, Roadmap 2024 of every device |
+ | `shaderSubgroupExtendedTypes` | `VkPhysicalDeviceVulkan12Features` | SIMD-group operations on 8-, 16- and 64-bit values; Vulkan 1.2 requires it |
+-| `shaderDemoteToHelperInvocation` | `VkPhysicalDeviceVulkan13Features` | a discarded fragment demoted to a helper, so its quad's derivatives stay defined; Vulkan 1.3 requires it |
+ | `shaderTerminateInvocation` | `VkPhysicalDeviceVulkan13Features` | a fragment's termination; Vulkan 1.3 requires it |
+ | `shaderZeroInitializeWorkgroupMemory` | `VkPhysicalDeviceVulkan13Features` | threadgroup memory zeroed at its declaration where the translator zeroes it; Vulkan 1.3 requires it |
+ | `timelineSemaphore` | `VkPhysicalDeviceVulkan12Features` | submission and completion |
+@@ -10227,7 +10225,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `synchronization2` | `VkPhysicalDeviceVulkan13Features` | barriers, layout changes and submission |
+ | `maintenance4` | `VkPhysicalDeviceVulkan13Features` | nothing of the runtime's own; Vulkan 1.3 requires it, and the translator's description states it enabled, so its modules are valid under it (`spirv-val --allow-localsizeid`) |
+ | `dynamicRendering` | `VkPhysicalDeviceVulkan13Features` | render passes |
+-| `pipelineCreationCacheControl` | `VkPhysicalDeviceVulkan13Features` | a kernel past the stage bound created from its helper's cache data alone, never compiled in the process (Kernels past the stage bound); Vulkan 1.3 requires it |
+ 
+ ### Portability features
+ 
+@@ -10567,6 +10564,12 @@ The others, but unified image layouts, are one feature each:
+ | `shaderBufferInt64Atomics` | `VkPhysicalDeviceVulkan12Features` | 64-bit atomics on buffers |
+ | `shaderSharedInt64Atomics` | `VkPhysicalDeviceVulkan12Features` | 64-bit atomics on threadgroup memory |
+ | `shaderFloat64` | `VkPhysicalDeviceFeatures` | 64-bit floats |
++| `subgroupSizeControl` | `VkPhysicalDeviceVulkan13Features` | a kernel pins a 32-lane subgroup where supported; without it, eligible compute SIMD operations use workgroup-memory emulation |
++| `computeFullSubgroups` | `VkPhysicalDeviceVulkan13Features` | a kernel requires full subgroups where supported; otherwise eligible compute SIMD operations use workgroup-memory emulation |
++| `robustImageAccess` | `VkPhysicalDeviceVulkan13Features` | image accesses use device robustness where enabled; otherwise the translator emits in-shader bounds checks |
++| `shaderDemoteToHelperInvocation` | `VkPhysicalDeviceVulkan13Features` | a discarded fragment is demoted to a helper where supported; otherwise discard is predicated when its uses permit, and unsupported cases are refused |
++| `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | lines use Metal's Bresenham rule where supported; otherwise line pipelines requiring that rule are refused instead of drawing with different coverage |
++| `pipelineCreationCacheControl` | `VkPhysicalDeviceVulkan13Features` | enables cache-only creation for heavy kernels; if absent, those kernels are refused rather than risking compilation in the consumer process |
+ | `shaderMaximalReconvergence` | `VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR` | SIMD groups that reconverge as Metal's do |
+ | `shaderSubgroupUniformControlFlow` | `VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR` | SIMD groups' reconvergence where maximal reconvergence is not offered |
+ | `maintenance8` | `VkPhysicalDeviceMaintenance8FeaturesKHR` | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand; where it is false, the sample branches over the offset's values, each branch with its value as `ConstOffset`, which costs compile time (Known gaps of pipeline states) |
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..4c8488140a59f0fb5a97f2eacce63bce51360c60 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -360,6 +360,8 @@ pub(crate) struct Core {
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
++    /// Device creation enabled the `bresenhamLines` feature for Metal's line coverage rule.
++    pub(crate) bresenham_lines: bool,
+     /// `core.multi_viewport` enabled on this device: allows up to 16 viewports and scissor
+     /// rectangles instead of 1.
+     pub(crate) multi_viewport: bool,
+@@ -759,6 +761,9 @@ pub(crate) struct Core {
+     pub(crate) caches: Caches,
+     /// [`DeviceOptions::stage_memory_ceiling`], kept with a memory breach and compared at a make.
+     pub(crate) stage_memory_ceiling: u64,
++    /// Device creation enabled the compile-required flag's feature. Without it, heavy kernels are
++    /// refused instead of risking compilation in this process.
++    pub(crate) pipeline_creation_cache_control: bool,
+     /// [`DeviceOptions::host_memory_limit`], which each allocation that holds host memory is
+     /// compared with ([`memory::allocate_spilling`]); the most a `u64` holds where it is `None`.
+     pub(crate) host_memory_limit: u64,
+@@ -1577,6 +1582,7 @@ impl Device {
+             drawless_resolve,
+             raster_order_writes: (capabilities.driver_bugs).contains(&DriverBug::RasterOrderWrites),
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
++            bresenham_lines: capabilities.features.line_rasterization.bresenham_lines == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+             capture_replay: match capabilities.buffer_device_address_capture_replay {
+@@ -1734,6 +1740,11 @@ impl Device {
+             translator,
+             caches,
+             stage_memory_ceiling: options.stage_memory_ceiling,
++            pipeline_creation_cache_control: capabilities
++                .features
++                .vulkan13
++                .pipeline_creation_cache_control
++                == vk::TRUE,
+             host_memory_limit: options.host_memory_limit.unwrap_or(u64::MAX),
+             stage_life: crate::stage::life(),
+             unwritten: crate::stage::Unwritten::default(),
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index de05aac4cbf61a3a194ac60260ed0bf3c0b3c636..6aa5e174cca20c271bd7a06a9438d04c9ed2fdc3 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2062,6 +2062,11 @@ pub enum Gap {
+         /// What the pipeline asks for.
+         kind: RenderPipelineKind,
+     },
++    /// A line pipeline requires Metal's Bresenham coverage rule, but the device does not report
++    /// `bresenhamLines` (or `VK_EXT_line_rasterization`).
++    ///
++    /// Basis: device (its default rule would silently change pixel coverage).
++    LineRasterization,
+     /// A draw or dispatch whose function declares `access::read_write` at texture slot `slot` and
+     /// reads it, where the texture bound there has a swizzle other than each channel's own (a view made
+     /// with one, [`Texture::new_texture_view_with_swizzle`](crate::Texture::new_texture_view_with_swizzle)):
+@@ -2239,6 +2244,9 @@ pub enum StageGap {
+     /// The device's driver writes no pipeline cache header, so its cache data holds no compile
+     /// another process can hand it: lavapipe's (an empty cache's data is 20 bytes in Mesa 26.2.4).
+     NoPipelineCache,
++    /// The device lacks `pipelineCreationCacheControl`, so the consumer cannot guarantee that
++    /// creating a heavy kernel from cache data will not compile it.
++    NoPipelineCompileControl,
+     /// A render pipeline's vertex or fragment stage past the render stages' bound, 99,109: no
+     /// helper compiles render stages.
+     RenderStage,
+@@ -4631,6 +4639,9 @@ impl fmt::Display for Gap {
+             Gap::RenderPipeline { kind } => {
+                 write!(f, "a render pipeline state with {kind:?} is not built")
+             }
++            Gap::LineRasterization => f.write_str(
++                "Metal's Bresenham line coverage requires VK_EXT_line_rasterization and bresenhamLines",
++            ),
+             Gap::TextureView {
+                 kind: TextureViewKind::CubeOfArray,
+             } => f.write_str(
+@@ -4657,6 +4668,9 @@ impl fmt::Display for Gap {
+                     StageGap::NoPipelineCache => {
+                         f.write_str("the device's driver keeps no pipeline cache data")
+                     }
++                    StageGap::NoPipelineCompileControl => f.write_str(
++                        "the device cannot guarantee cache-only pipeline creation in this process",
++                    ),
+                     StageGap::RenderStage => f.write_str("no helper compiles a render stage"),
+                 }
+             }
+diff --git a/crates/metal2vulkan-runtime/src/error/basis.rs b/crates/metal2vulkan-runtime/src/error/basis.rs
+index c8ed848b7e67d9a69533cb83663e624dd83d87fd..0c68b543fd018cebfcefd238bff3438f8808cb11 100644
+--- a/crates/metal2vulkan-runtime/src/error/basis.rs
++++ b/crates/metal2vulkan-runtime/src/error/basis.rs
+@@ -199,6 +199,7 @@ impl Gap {
+             Gap::TiledSurfaceBuffer { .. } => RefusalBasis::Ours,
+             Gap::BufferCopyAlignment { .. } => RefusalBasis::Ours,
+             Gap::RenderPipeline { .. } => RefusalBasis::Ours,
++            Gap::LineRasterization => RefusalBasis::Device,
+             Gap::SwizzledReadWrite { .. } => RefusalBasis::Ours,
+             Gap::OpenClLineTexture { .. } => RefusalBasis::Ours,
+             Gap::StorageElement { .. } => RefusalBasis::Ours,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 8b608a39c88e46cc23401591eabdac7c0467d8a2..fa6b8e35eea0bcb76187b82dd3900bb3a840379d 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -25,12 +25,8 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
+ /// them: the listing of portability devices, which the floor then checks as it checks any device.
+ pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
+ 
+-/// The device extensions the runtime requires and device creation enables: presenting and lines drawn
+-/// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+-pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+-    ash::khr::swapchain::NAME,
+-    ash::ext::line_rasterization::NAME,
+-];
++/// The device extensions the runtime requires and device creation enables: presenting.
++pub const DEVICE_EXTENSIONS: &[&CStr] = &[ash::khr::swapchain::NAME];
+ 
+ /// No Metal counterpart: the time domains a device with clock calibration reads together, by
+ /// which a device's calibration extension qualifies: its own clock, and the host clock of
+@@ -50,7 +46,8 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
+ /// The device extensions device creation enables where the device lists them: the SIMD groups'
+ /// reconvergence modes, each for the optional features of its own, quad control and the fragment
+ /// shader interlock, for `shaderQuadControl` and `fragmentShaderPixelInterlock` where the device
+-/// reports them, the shader stencil export, through which a fragment function's `[[stencil]]`
++/// reports them, `VK_EXT_line_rasterization`, for Bresenham lines only where its feature is
++/// reported, the shader stencil export, through which a fragment function's `[[stencil]]`
+ /// output is the fragment's stencil reference (`FragStencilRefEXT`), the portability subset, which
+ /// Vulkan requires enabled where a device lists it, with the portability features the floor asks
+ /// of such a device and those of the others the translator names that it states, the vertex attribute divisor's two extensions, for the step-rate feature
+@@ -78,6 +75,7 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
+ /// a render pass rasterizes at the sample positions its descriptor sets, where its properties
+ /// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
+ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
++    ash::ext::line_rasterization::NAME,
+     ash::ext::robustness2::NAME,
+     ash::khr::shader_maximal_reconvergence::NAME,
+     ash::khr::shader_subgroup_uniform_control_flow::NAME,
+@@ -852,24 +850,11 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
+     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
+     feature!(vulkan12.vulkan_memory_model_device_scope => VulkanMemoryModelDeviceScope),
+-    // SIMD groups at Metal's width of 32: a kernel's subgroup size pinned where the device lists
+-    // compute in `requiredSubgroupSizeStages`, and its subgroups required full. Both are Vulkan
+-    // 1.3's.
+-    feature!(vulkan13.subgroup_size_control => SubgroupSizeControl),
+-    feature!(vulkan13.compute_full_subgroups => ComputeFullSubgroups),
+-    // An image access out of range: a write or an atomic is dropped and a read answers zero, as
+-    // Metal's, with no guard in the shader. Vulkan 1.3's.
+-    feature!(vulkan13.robust_image_access => RobustImageAccess),
+     // A render pipeline's color attachments blend each by its own state, as Metal's do, and a
+     // fragment function writes and atomically updates device memory, as Metal's may. Vulkan 1.4
+     // requires both of every graphics device.
+     feature!(core.independent_blend => IndependentBlend),
+     feature!(core.fragment_stores_and_atomics => FragmentStoresAndAtomics),
+-    // A line drawn by Bresenham's rule, which is Metal's: the pixels whose diamond the line exits.
+-    // Vulkan's default rule is the device's own, the rectangle of the line's width on a device
+-    // whose `strictLines` is set (lavapipe, NVIDIA's driver). Vulkan 1.4 requires it of every
+-    // device.
+-    feature!(line_rasterization.bresenham_lines => BresenhamLines),
+     // An indexed draw's 32-bit indices past `2^24 - 1`, which Metal draws. Vulkan 1.4 and
+     // Roadmap 2022 require it of every device.
+     feature!(core.full_draw_index_uint32 => FullDrawIndexUint32),
+@@ -916,7 +901,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // device that lists `VK_KHR_shader_draw_parameters`, and Roadmap 2024 of every device.
+     feature!(vulkan11.shader_draw_parameters => ShaderDrawParameters),
+     feature!(vulkan12.shader_subgroup_extended_types => ShaderSubgroupExtendedTypes),
+-    feature!(vulkan13.shader_demote_to_helper_invocation => ShaderDemoteToHelperInvocation),
+     feature!(vulkan13.shader_terminate_invocation => ShaderTerminateInvocation),
+     feature!(vulkan13.shader_zero_initialize_workgroup_memory => ShaderZeroInitializeWorkgroupMemory),
+     // Submission, barriers and render passes.
+@@ -930,10 +914,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // modules are valid under it (`spirv-val --allow-localsizeid`).
+     feature!(vulkan13.maintenance4 => Maintenance4),
+     feature!(vulkan13.dynamic_rendering),
+-    // A kernel past the stage bound is created only from its helper's cache data, with
+-    // `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`, so the process never compiles
+-    // it (`crate::stage`). Vulkan 1.3 requires it.
+-    feature!(vulkan13.pipeline_creation_cache_control),
+ ];
+ 
+ /// The features of the portability subset the runtime requires of a device that lists
+@@ -996,6 +976,19 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     // reported; elsewhere the translator emits an in-shader bounds check.
+     feature!(robustness2.robust_image_access2 => RobustImageAccess2),
+     feature!(robustness2.null_descriptor => NullDescriptor),
++    // These features select faster shader forms. The translator has exact alternatives when a
++    // device does not report them: compute SIMD groups use workgroup-memory emulation, image
++    // accesses get in-shader bounds checks, and fragment discard is predicated where its
++    // surrounding operations permit it.
++    feature!(vulkan13.subgroup_size_control => SubgroupSizeControl),
++    feature!(vulkan13.compute_full_subgroups => ComputeFullSubgroups),
++    feature!(vulkan13.robust_image_access => RobustImageAccess),
++    feature!(vulkan13.shader_demote_to_helper_invocation => ShaderDemoteToHelperInvocation),
++    // Pipelines requiring Metal's Bresenham line rule are refused when this is unavailable.
++    feature!(line_rasterization.bresenham_lines => BresenhamLines),
++    // Heavy kernels are refused rather than compiled in the consumer process when the driver
++    // cannot guarantee that a pipeline-cache miss will not compile.
++    feature!(vulkan13.pipeline_creation_cache_control),
+     // 8-bit values in storage buffers and device addresses: narrow 8-bit loads and stores where
+     // reported; elsewhere the translator lowers 8-bit buffer accesses to 32-bit word loads and
+     // masked atomic stores (Adreno 6xx under Turnip).
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 22a10890da37d3ad486eab984e3c58b1ef607e0f..8f367e72f8bc5884b749d49d0b039a34a18089d5 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -71,11 +71,10 @@
+ //! class; under any other class it rasterizes nothing and runs the vertex function all the same,
+ //! so the encoder draws such points behind an empty scissor.
+ //!
+-//! A line is drawn by Bresenham's rule, which is Metal's (`bresenhamLines`, Floor): the line
+-//! class's `VkPipeline` chains `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`, except under alpha to
+-//! coverage or alpha to one, which the mode does not take, where the device's default rule draws
+-//! it. Either way its pixels are the device's, within Vulkan's allowance of the diamond-exit rule,
+-//! which a draw of lines records (`RenderCommandEncoder::LINE_NOTE`).
++//! A line is drawn by Bresenham's rule, which is Metal's (`bresenhamLines`, optional): the line
++//! class's `VkPipeline` chains `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT` where supported, except
++//! under alpha to coverage or alpha to one, which the mode does not take, where the device's
++//! default rule draws it. A pipeline requiring Bresenham is refused if unavailable.
+ //!
+ //! A content whose vertex function is post-tessellation draws patches alone, so its one
+ //! `VkPipeline` is the patch class's, its main one: the translator's synthesized vertex and
+@@ -1958,6 +1957,14 @@ fn lines_by_device_rule(fixed: &Fixed) -> bool {
+     fixed.alpha_to_coverage || fixed.alpha_to_one
+ }
+ 
++pub(crate) fn require_bresenham_lines(enabled: bool) -> Result<(), Error> {
++    if enabled {
++        Ok(())
++    } else {
++        Err(Error::Unsupported(Gap::LineRasterization))
++    }
++}
++
+ /// The samplers a state of a content numbers and the constexpr samplers its functions sample
+ /// through ([`RenderCompiled::numbered`]).
+ type Numbering = (Vec<NumberedSampler>, Vec<(usize, CombinedSampler)>);
+@@ -4202,6 +4209,7 @@ impl RenderCompiled {
+             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+         let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
+         if draws_lines && !lines_by_device_rule(fixed) {
++            require_bresenham_lines(core.bresenham_lines)?;
+             rasterization = rasterization.push_next(&mut line);
+         }
+         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
+diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
+index c5efa770db8092e2ee14f5448b360154ef1d6f22..e1c54323f2da2d12cf95a3dbb15f57fa127f5941 100644
+--- a/crates/metal2vulkan-runtime/src/stage.rs
++++ b/crates/metal2vulkan-runtime/src/stage.rs
+@@ -477,6 +477,17 @@ fn gap(weight: u64, cause: StageGap) -> Error {
+     Error::Unsupported(Gap::StageSize { weight, cause })
+ }
+ 
++pub(crate) fn require_pipeline_creation_cache_control(
++    weight: u64,
++    enabled: bool,
++) -> Result<(), Error> {
++    if enabled {
++        Ok(())
++    } else {
++        Err(gap(weight, StageGap::NoPipelineCompileControl))
++    }
++}
++
+ /// A compute `VkPipeline` of `heavy` that `make` creates through the cache and of the shader
+ /// module it is given, with `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT` in its
+ /// create info and the creation feedback it is given chained to it: through a cache made of the
+@@ -486,7 +497,8 @@ fn gap(weight: u64, cause: StageGap) -> Error {
+ ///
+ /// Err: [`Error::StageUnfilled`] where the directory holds no entry for it; [`Gap::StageSize`]
+ /// where it holds a breach, where the driver answers compile-required for its data (kept as a
+-/// breach), on a device with no cache directory or whose driver writes no pipeline cache header;
++/// breach), on a device without pipeline-compile control or cache directory, or whose driver
++/// writes no pipeline cache header;
+ /// [`Error::Vulkan`] where the cache's, the module's or the pipeline's create fails otherwise.
+ pub(crate) fn made(
+     core: &Core,
+@@ -500,6 +512,7 @@ pub(crate) fn made(
+     ) -> Created,
+ ) -> Result<vk::Pipeline, Error> {
+     let weight = heavy.weight;
++    require_pipeline_creation_cache_control(weight, core.pipeline_creation_cache_control)?;
+     let dir = (core.caches.dir()).ok_or_else(|| gap(weight, StageGap::NoCacheDirectory))?;
+     let dir = dir.join(STAGES);
+     let header = (core.caches.header()).ok_or_else(|| gap(weight, StageGap::NoPipelineCache))?;
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 192218778fc22c54759a0e4021a2cc06d8a85e45..566c4b6c5f41be42b56a30d63c42c12c3ad7fea1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -99,9 +99,6 @@ pub(super) fn at_the_floor() -> Queried {
+     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
+     features.vulkan12.vulkan_memory_model = vk::TRUE;
+     features.vulkan12.vulkan_memory_model_device_scope = vk::TRUE;
+-    features.vulkan13.subgroup_size_control = vk::TRUE;
+-    features.vulkan13.compute_full_subgroups = vk::TRUE;
+-    features.vulkan13.robust_image_access = vk::TRUE;
+     features.core.independent_blend = vk::TRUE;
+     features.core.fragment_stores_and_atomics = vk::TRUE;
+     features.core.tessellation_shader = vk::TRUE;
+@@ -110,16 +107,13 @@ pub(super) fn at_the_floor() -> Queried {
+     features.vulkan11.multiview = vk::TRUE;
+     features.vulkan11.shader_draw_parameters = vk::TRUE;
+     features.vulkan12.shader_subgroup_extended_types = vk::TRUE;
+-    features.vulkan13.shader_demote_to_helper_invocation = vk::TRUE;
+     features.vulkan13.shader_terminate_invocation = vk::TRUE;
+     features.vulkan13.shader_zero_initialize_workgroup_memory = vk::TRUE;
+     features.vulkan12.timeline_semaphore = vk::TRUE;
+     features.vulkan12.host_query_reset = vk::TRUE;
+     features.vulkan13.synchronization2 = vk::TRUE;
+     features.vulkan13.dynamic_rendering = vk::TRUE;
+-    features.vulkan13.pipeline_creation_cache_control = vk::TRUE;
+     features.vulkan13.maintenance4 = vk::TRUE;
+-    features.line_rasterization.bresenham_lines = vk::TRUE;
+ 
+     Queried {
+         version: vk::make_api_version(0, 1, 3, 0),
+@@ -419,8 +413,9 @@ fn a_consumer_s_loader_is_its_path_alone() {
+ 
+ /// The translator's description is restricted to what device creation enables: a feature or an
+ /// extension the device reports beyond the floor is outside the enable set, so the translator's
+-/// profile never relies on it, and the floor's `robustImageAccess`, `robustImageAccess2`,
+-/// `independentBlend`, `fragmentStoresAndAtomics` and `nullDescriptor` are in it.
++/// profile never relies on it, and reported optional features such as `robustImageAccess`,
++/// `robustImageAccess2`, `independentBlend`, `fragmentStoresAndAtomics` and `nullDescriptor` are
++/// in it.
+ /// `VK_EXT_robustness2`'s robust buffer access stays off where the device reports it.
+ #[test]
+ fn the_translator_sees_only_what_device_creation_enables() {
+@@ -429,6 +424,7 @@ fn the_translator_sees_only_what_device_creation_enables() {
+     let mut device = at_the_floor();
+     device.features.core.geometry_shader = vk::TRUE;
+     device.features.vulkan13.robust_image_access = vk::TRUE;
++    device.features.vulkan13.shader_demote_to_helper_invocation = vk::TRUE;
+     device
+         .extensions
+         .push(ash::ext::robustness2::NAME.to_owned());
+@@ -531,7 +527,9 @@ fn a_device_at_the_floor_is_above_it() {
+     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
+     assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
+     assert_eq!(enabled.vulkan12.shader_output_layer, vk::TRUE);
+-    assert_eq!(enabled.vulkan13.robust_image_access, vk::TRUE);
++    assert_eq!(enabled.vulkan13.subgroup_size_control, vk::FALSE);
++    assert_eq!(enabled.vulkan13.compute_full_subgroups, vk::FALSE);
++    assert_eq!(enabled.vulkan13.robust_image_access, vk::FALSE);
+     assert_eq!(enabled.core.independent_blend, vk::TRUE);
+     assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
+     assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
+@@ -541,7 +539,7 @@ fn a_device_at_the_floor_is_above_it() {
+     assert_eq!(enabled.vulkan12.shader_subgroup_extended_types, vk::TRUE);
+     assert_eq!(
+         enabled.vulkan13.shader_demote_to_helper_invocation,
+-        vk::TRUE
++        vk::FALSE
+     );
+     assert_eq!(enabled.vulkan13.shader_terminate_invocation, vk::TRUE);
+     assert_eq!(
+@@ -601,7 +599,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 56] = [
++    let cases: [(Clear, Missing); 50] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -730,18 +728,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan12.host_query_reset = vk::FALSE,
+             feature(V12, "hostQueryReset"),
+         ),
+-        (
+-            |f| f.vulkan13.subgroup_size_control = vk::FALSE,
+-            feature(V13, "subgroupSizeControl"),
+-        ),
+-        (
+-            |f| f.vulkan13.compute_full_subgroups = vk::FALSE,
+-            feature(V13, "computeFullSubgroups"),
+-        ),
+-        (
+-            |f| f.vulkan13.robust_image_access = vk::FALSE,
+-            feature(V13, "robustImageAccess"),
+-        ),
+         (
+             |f| f.core.independent_blend = vk::FALSE,
+             feature(CORE, "independentBlend"),
+@@ -774,10 +760,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan12.shader_subgroup_extended_types = vk::FALSE,
+             feature(V12, "shaderSubgroupExtendedTypes"),
+         ),
+-        (
+-            |f| f.vulkan13.shader_demote_to_helper_invocation = vk::FALSE,
+-            feature(V13, "shaderDemoteToHelperInvocation"),
+-        ),
+         (
+             |f| f.vulkan13.shader_terminate_invocation = vk::FALSE,
+             feature(V13, "shaderTerminateInvocation"),
+@@ -794,10 +776,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan13.dynamic_rendering = vk::FALSE,
+             feature(V13, "dynamicRendering"),
+         ),
+-        (
+-            |f| f.vulkan13.pipeline_creation_cache_control = vk::FALSE,
+-            feature(V13, "pipelineCreationCacheControl"),
+-        ),
+         (
+             |f| f.vulkan13.maintenance4 = vk::FALSE,
+             feature(V13, "maintenance4"),
+@@ -846,13 +824,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.large_points = vk::FALSE,
+             feature(CORE, "largePoints"),
+         ),
+-        (
+-            |f| f.line_rasterization.bresenham_lines = vk::FALSE,
+-            feature(
+-                "VkPhysicalDeviceLineRasterizationFeaturesEXT",
+-                "bresenhamLines",
+-            ),
+-        ),
+     ];
+     assert_eq!(
+         cases.len(),
+@@ -1455,7 +1426,6 @@ fn every_missing_item_is_named_at_once() {
+         below.missing,
+         [
+             Missing::Extension(ash::khr::swapchain::NAME),
+-            Missing::Extension(ash::ext::line_rasterization::NAME),
+             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
+             Missing::Limit {
+@@ -1477,7 +1447,7 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.to_string(),
+         "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+-         VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
++         VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
+@@ -2335,7 +2305,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 13] = [
++    let cases: [(Set, &str); 19] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2374,6 +2344,30 @@ fn the_optional_features_decide_the_capabilities() {
+             |f| f.robustness2.null_descriptor = vk::TRUE,
+             "null_descriptor",
+         ),
++        (
++            |f| f.vulkan13.subgroup_size_control = vk::TRUE,
++            "subgroup_size_control",
++        ),
++        (
++            |f| f.vulkan13.compute_full_subgroups = vk::TRUE,
++            "compute_full_subgroups",
++        ),
++        (
++            |f| f.vulkan13.robust_image_access = vk::TRUE,
++            "robust_image_access",
++        ),
++        (
++            |f| f.vulkan13.shader_demote_to_helper_invocation = vk::TRUE,
++            "shader_demote_to_helper_invocation",
++        ),
++        (
++            |f| f.line_rasterization.bresenham_lines = vk::TRUE,
++            "bresenham_lines",
++        ),
++        (
++            |f| f.vulkan13.pipeline_creation_cache_control = vk::TRUE,
++            "pipeline_creation_cache_control",
++        ),
+         (
+             |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
+             "storage_buffer8_bit_access",
+@@ -2390,6 +2384,9 @@ fn the_optional_features_decide_the_capabilities() {
+     );
+     for (index, (set, answer)) in cases.into_iter().enumerate() {
+         let mut device = at_the_floor();
++        device
++            .extensions
++            .push(ash::ext::line_rasterization::NAME.to_owned());
+         set(&mut device.features);
+         let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+         let answers = [
+@@ -2421,6 +2418,38 @@ fn the_optional_features_decide_the_capabilities() {
+                 "storage_buffer16_bit_access",
+                 capabilities.features.vulkan11.storage_buffer16_bit_access == vk::TRUE,
+             ),
++            (
++                "subgroup_size_control",
++                capabilities.features.vulkan13.subgroup_size_control == vk::TRUE,
++            ),
++            (
++                "compute_full_subgroups",
++                capabilities.features.vulkan13.compute_full_subgroups == vk::TRUE,
++            ),
++            (
++                "robust_image_access",
++                capabilities.features.vulkan13.robust_image_access == vk::TRUE,
++            ),
++            (
++                "shader_demote_to_helper_invocation",
++                capabilities
++                    .features
++                    .vulkan13
++                    .shader_demote_to_helper_invocation
++                    == vk::TRUE,
++            ),
++            (
++                "bresenham_lines",
++                capabilities.features.line_rasterization.bresenham_lines == vk::TRUE,
++            ),
++            (
++                "pipeline_creation_cache_control",
++                capabilities
++                    .features
++                    .vulkan13
++                    .pipeline_creation_cache_control
++                    == vk::TRUE,
++            ),
+         ];
+         for (name, value) in answers {
+             assert_eq!(
+diff --git a/crates/metal2vulkan-runtime/src/tests/render.rs b/crates/metal2vulkan-runtime/src/tests/render.rs
+index b42058e46af13a9d898f9c33b485ef5f8308f8a9..29d38cf3f9c7e9806fb2e4346dc09cefd6f123fe 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render.rs
+@@ -34,6 +34,15 @@
+ //!
+ //! `llvm-as` assembles the fixtures; without it a test skips visibly.
+ 
++#[test]
++fn line_pipelines_without_bresenham_support_are_refused() {
++    assert!(crate::render::require_bresenham_lines(true).is_ok());
++    assert!(matches!(
++        crate::render::require_bresenham_lines(false),
++        Err(crate::Error::Unsupported(crate::Gap::LineRasterization))
++    ));
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::cache::{hex, read_record};
+diff --git a/crates/metal2vulkan-runtime/src/tests/stage.rs b/crates/metal2vulkan-runtime/src/tests/stage.rs
+index da884ba8318e3d2feef0b3b0fd6ca04244d63ec6..49a254d1865381e5483da3ec7efaaba6c1b63ca7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/stage.rs
++++ b/crates/metal2vulkan-runtime/src/tests/stage.rs
+@@ -16,6 +16,7 @@
+ //! only once kept there too; and a device that enables the presenting extensions takes the
+ //! entries a device without them kept.
+ 
++use crate::error::{Error, Gap, StageGap};
+ use crate::stage::{
+     keep_entry, met, read_entry, read_frame, write_frame, Entry, Framing, Met, StageBounds,
+ };
+@@ -47,6 +48,18 @@ const HEADER: [u8; 32] = [7; 32];
+ /// The device life the entries are read in, where the life does not matter.
+ const LIFE: u64 = 1;
+ 
++#[test]
++fn heavy_pipeline_creation_without_compile_control_is_refused() {
++    assert!(crate::stage::require_pipeline_creation_cache_control(100_000, true).is_ok());
++    assert!(matches!(
++        crate::stage::require_pipeline_creation_cache_control(100_000, false),
++        Err(Error::Unsupported(Gap::StageSize {
++            weight: 100_000,
++            cause: StageGap::NoPipelineCompileControl,
++        }))
++    ));
++}
++
+ /// The key numbered `at`.
+ fn key(at: u8) -> [u8; 32] {
+     [at; 32]
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 33a4f0a855dcd3912394533cf10aee81e03d6e9b..836af17d0bf263920fe22287cf405efc0278f681 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1117,8 +1117,7 @@
+     },
+     "m2v_runtime_floor": {
+       "extensions": {
+-        "VK_KHR_swapchain": 1,
+-        "VK_EXT_line_rasterization": 1
++        "VK_KHR_swapchain": 1
+       },
+       "features": {
+         "VkPhysicalDeviceFeatures": {
+@@ -1173,19 +1172,11 @@
+           "shaderOutputLayer": true
+         },
+         "VkPhysicalDeviceVulkan13Features": {
+-          "subgroupSizeControl": true,
+-          "computeFullSubgroups": true,
+-          "robustImageAccess": true,
+-          "shaderDemoteToHelperInvocation": true,
+           "shaderTerminateInvocation": true,
+           "shaderZeroInitializeWorkgroupMemory": true,
+           "synchronization2": true,
+           "dynamicRendering": true,
+-          "pipelineCreationCacheControl": true,
+           "maintenance4": true
+-        },
+-        "VkPhysicalDeviceLineRasterizationFeaturesEXT": {
+-          "bresenhamLines": true
+         }
+       },
+       "properties": {
+@@ -2231,7 +2222,7 @@
+       "history": [
+         {
+           "revision": 1,
+-          "date": "2026-09-29",
++          "date": "2026-12-27",
+           "author": "metal2vulkan",
+           "comment": "Generated by scripts/regen-device-profiles/regen_device_profiles.py; see provenance."
+         }
+diff --git a/scripts/regen-device-profiles/regen_device_profiles.py b/scripts/regen-device-profiles/regen_device_profiles.py
+index f9da3ba4d868e15d5e20fbee205a8cd77682107a..2526602f09e70aaa492642ea9f9a8521610c3515 100755
+--- a/scripts/regen-device-profiles/regen_device_profiles.py
++++ b/scripts/regen-device-profiles/regen_device_profiles.py
+@@ -61,7 +61,7 @@ SCHEMA = "https://schema.khronos.org/vulkan/profiles-0.8-latest.json#"
+ CONVERTER = "scripts/regen-device-profiles/regen_device_profiles.py"
+ # Date recorded in generated profile history. Bump it when regenerated content changes, so that
+ # rerunning the script over unchanged sources is byte-identical.
+-GENERATED = "2026-09-29"
++GENERATED = "2026-12-27"
+ 
+ RAW = "https://raw.githubusercontent.com/KhronosGroup/"
+ REGISTRY = {
+@@ -103,7 +103,6 @@ REQUIRED_FEATURES_BLOCK = "m2v_required_features"
+ RUNTIME_FLOOR = {
+     "extensions": {
+         "VK_KHR_swapchain": 1,
+-        "VK_EXT_line_rasterization": 1,
+     },
+     "features": {
+         "VkPhysicalDeviceFeatures": {member: True for member in (
+@@ -136,11 +135,8 @@ RUNTIME_FLOOR = {
+             "shaderSubgroupExtendedTypes", "timelineSemaphore", "hostQueryReset",
+             "shaderOutputLayer")},
+         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
+-            "subgroupSizeControl", "computeFullSubgroups", "robustImageAccess",
+-            "shaderDemoteToHelperInvocation", "shaderTerminateInvocation",
+-            "shaderZeroInitializeWorkgroupMemory", "synchronization2", "dynamicRendering",
+-            "pipelineCreationCacheControl", "maintenance4")},
+-        "VkPhysicalDeviceLineRasterizationFeaturesEXT": {"bresenhamLines": True},
++            "shaderTerminateInvocation", "shaderZeroInitializeWorkgroupMemory",
++            "synchronization2", "dynamicRendering", "maintenance4")},
+     },
+     "properties": {
+         "VkPhysicalDeviceProperties": {"limits": {

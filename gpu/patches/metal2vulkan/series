@@ -106,3 +106,5 @@ Runtime-allow-view-format-list-on-external-drawable-.patch
 Runtime-cap-idle-pipeline-cache-checkpoint-threshold.patch
 Runtime-prune-unused-trailing-Memoryless-color-attac.patch
 Runtime-keep-extended-range-texture-lowering-lazy-pe.patch
+Runtime-keep-safe-Vulkan-fallbacks-below-the-full-fl.patch
+Runtime-fall-back-to-default-line-rasterization-with.patch

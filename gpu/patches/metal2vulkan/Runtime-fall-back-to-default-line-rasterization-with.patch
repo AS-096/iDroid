@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AS-096 <82575215+AS-096@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:57:26 +0800
+Subject: [PATCH] Runtime: fall back to default line rasterization without
+ bresenhamLines
+
+When a device does not expose VK_EXT_line_rasterization (bresenhamLines), draw line pipelines using Vulkan's default line rule rather than refusing the draw with Unsupported(LineRasterization). Draws of lines continue to record RenderCommandEncoder::LINE_NOTE.
+
+Fixes missing/transparent Dock context menus on Maleoon 910 (strictLines = 1), where WindowServer draws line primitives with fixed_vert_lph_spc and fixed_frag_lph_cpf.
+
+Upstream-Status: Pending
+Signed-off-by: AS-096 <82575215+AS-096@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         | 14 +++----
+ crates/metal2vulkan-runtime/src/floor.rs      |  2 +-
+ crates/metal2vulkan-runtime/src/render.rs     | 38 +++++++++----------
+ .../metal2vulkan-runtime/src/tests/render.rs  | 13 ++++---
+ 4 files changed, 35 insertions(+), 32 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 3d643e7baa876450a6f9aac43fe768347b5992f1..4d4ca85dfb9c1ad7095fa21ab1df7c32de9f0658 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7728,11 +7728,11 @@ cache is answered compile-required on both.
+   culled by the device's own rule (its `pointClippingBehavior` and the driver's handling of the
+   viewport), as Metal states no rule for it (docs/API.md, section 10).
+ - A line is drawn by Bresenham's rule, which is Metal's: the pixels whose diamond the line exits
+-  (`bresenhamLines`, where supported); otherwise the pipeline is refused. The line class's
+-  `VkPipeline` chains
+-  `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`, except for a state that enables alpha to coverage or
+-  alpha to one, which Vulkan's Bresenham mode does not take: its lines are drawn by the device's
+-  default rule, the rectangle of the line's width on a device whose `strictLines` is set. Either
++  (`bresenhamLines`, where supported). The line class's `VkPipeline` chains
++  `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`, except when the device lacks `bresenhamLines` or a
++  state enables alpha to coverage or alpha to one, which Vulkan's Bresenham mode does not take: its
++  lines are drawn by the device's default rule, the rectangle of the line's width on a device whose
++  `strictLines` is set. Either
+   way a line's pixels are the device's: Vulkan's Bresenham mode lets a fragment lie up to one
+   pixel in x or y from the diamond-exit rule's, and a draw of lines, or of triangles under the
+   `Lines` fill mode, carries `PrecisionNote::DeviceLineRasterization`
+@@ -10132,7 +10132,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device |
+ | `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
+ | `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
+-| `VK_EXT_line_rasterization` | device, where listed | Bresenham lines; a line pipeline is refused if the device does not report `bresenhamLines` |
++| `VK_EXT_line_rasterization` | device, where listed | Bresenham lines; without `bresenhamLines`, line pipelines use the device's default rule |
+ | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
+ | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
+ | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
+@@ -10568,7 +10568,7 @@ The others, but unified image layouts, are one feature each:
+ | `computeFullSubgroups` | `VkPhysicalDeviceVulkan13Features` | a kernel requires full subgroups where supported; otherwise eligible compute SIMD operations use workgroup-memory emulation |
+ | `robustImageAccess` | `VkPhysicalDeviceVulkan13Features` | image accesses use device robustness where enabled; otherwise the translator emits in-shader bounds checks |
+ | `shaderDemoteToHelperInvocation` | `VkPhysicalDeviceVulkan13Features` | a discarded fragment is demoted to a helper where supported; otherwise discard is predicated when its uses permit, and unsupported cases are refused |
+-| `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | lines use Metal's Bresenham rule where supported; otherwise line pipelines requiring that rule are refused instead of drawing with different coverage |
++| `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | lines use Metal's Bresenham rule where supported; otherwise line pipelines fall back to the device's default rule (`RenderCommandEncoder::LINE_NOTE`) |
+ | `pipelineCreationCacheControl` | `VkPhysicalDeviceVulkan13Features` | enables cache-only creation for heavy kernels; if absent, those kernels are refused rather than risking compilation in the consumer process |
+ | `shaderMaximalReconvergence` | `VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR` | SIMD groups that reconverge as Metal's do |
+ | `shaderSubgroupUniformControlFlow` | `VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR` | SIMD groups' reconvergence where maximal reconvergence is not offered |
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index fa6b8e35eea0bcb76187b82dd3900bb3a840379d..ebaa1d48ecf172e1051c9081d8d1e7a01f4538b0 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -984,7 +984,7 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     feature!(vulkan13.compute_full_subgroups => ComputeFullSubgroups),
+     feature!(vulkan13.robust_image_access => RobustImageAccess),
+     feature!(vulkan13.shader_demote_to_helper_invocation => ShaderDemoteToHelperInvocation),
+-    // Pipelines requiring Metal's Bresenham line rule are refused when this is unavailable.
++    // Lines use the device's default rule when Bresenham rasterization is unavailable.
+     feature!(line_rasterization.bresenham_lines => BresenhamLines),
+     // Heavy kernels are refused rather than compiled in the consumer process when the driver
+     // cannot guarantee that a pipeline-cache miss will not compile.
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8f367e72f8bc5884b749d49d0b039a34a18089d5..43caa08f66d4113a6b585f649121531e89c1556c 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -74,7 +74,8 @@
+ //! A line is drawn by Bresenham's rule, which is Metal's (`bresenhamLines`, optional): the line
+ //! class's `VkPipeline` chains `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT` where supported, except
+ //! under alpha to coverage or alpha to one, which the mode does not take, where the device's
+-//! default rule draws it. A pipeline requiring Bresenham is refused if unavailable.
++//! default rule draws it. Without `bresenhamLines`, the line class falls back to the device's
++//! default rule as well, and draws of lines continue to record `RenderCommandEncoder::LINE_NOTE`.
+ //!
+ //! A content whose vertex function is post-tessellation draws patches alone, so its one
+ //! `VkPipeline` is the patch class's, its main one: the translator's synthesized vertex and
+@@ -1950,19 +1951,19 @@ fn render_pipeline_state(
+     })
+ }
+ 
+-/// Whether a content's lines are drawn by the device's default rule rather than Bresenham's:
+-/// its state enables alpha to coverage or alpha to one, which Vulkan's Bresenham mode does not
+-/// take (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`).
+-fn lines_by_device_rule(fixed: &Fixed) -> bool {
+-    fixed.alpha_to_coverage || fixed.alpha_to_one
++/// Whether a line state uses the device's default rule rather than Bresenham's: the device lacks
++/// `bresenhamLines`, or the state enables alpha to coverage or alpha to one, which Vulkan's
++/// Bresenham mode does not take (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`).
++pub(crate) fn lines_by_device_rule_flags(
++    bresenham_lines: bool,
++    alpha_to_coverage: bool,
++    alpha_to_one: bool,
++) -> bool {
++    !bresenham_lines || alpha_to_coverage || alpha_to_one
+ }
+ 
+-pub(crate) fn require_bresenham_lines(enabled: bool) -> Result<(), Error> {
+-    if enabled {
+-        Ok(())
+-    } else {
+-        Err(Error::Unsupported(Gap::LineRasterization))
+-    }
++fn lines_by_device_rule(fixed: &Fixed, bresenham_lines: bool) -> bool {
++    lines_by_device_rule_flags(bresenham_lines, fixed.alpha_to_coverage, fixed.alpha_to_one)
+ }
+ 
+ /// The samplers a state of a content numbers and the constexpr samplers its functions sample
+@@ -4199,17 +4200,16 @@ impl RenderCompiled {
+             .rasterizer_discard_enable(fixed.discard)
+             .line_width(1.0);
+         // Lines, of the line class or a triangle's edges under `Lines`, draw by Bresenham's rule,
+-        // Metal's (`bresenhamLines`, Floor), except under alpha to coverage or alpha to one, which
+-        // Vulkan's Bresenham mode does not take
+-        // (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`; the runtime enables no
+-        // sample shading, the third it names): such a state draws its lines by the device's
+-        // default rule (`lines_by_device_rule`). Either way a draw of lines records
++        // Metal's (`bresenhamLines`, optional), except when the device lacks `bresenhamLines` or
++        // the state enables alpha to coverage or alpha to one, which Vulkan's Bresenham mode does
++        // not take (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`; the runtime
++        // enables no sample shading, the third it names): such a state draws its lines by the
++        // device's default rule (`lines_by_device_rule`). Either way a draw of lines records
+         // `RenderCommandEncoder::LINE_NOTE`.
+         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+         let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
+-        if draws_lines && !lines_by_device_rule(fixed) {
+-            require_bresenham_lines(core.bresenham_lines)?;
++        if draws_lines && !lines_by_device_rule(fixed, core.bresenham_lines) {
+             rasterization = rasterization.push_next(&mut line);
+         }
+         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
+diff --git a/crates/metal2vulkan-runtime/src/tests/render.rs b/crates/metal2vulkan-runtime/src/tests/render.rs
+index 29d38cf3f9c7e9806fb2e4346dc09cefd6f123fe..8506ee47b4f05eb5b76834ec4b1a62aa6ba9f006 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render.rs
+@@ -35,12 +35,15 @@
+ //! `llvm-as` assembles the fixtures; without it a test skips visibly.
+ 
+ #[test]
+-fn line_pipelines_without_bresenham_support_are_refused() {
+-    assert!(crate::render::require_bresenham_lines(true).is_ok());
+-    assert!(matches!(
+-        crate::render::require_bresenham_lines(false),
+-        Err(crate::Error::Unsupported(crate::Gap::LineRasterization))
++fn line_pipelines_without_bresenham_use_device_rule() {
++    assert!(!crate::render::lines_by_device_rule_flags(
++        true, false, false
+     ));
++    assert!(crate::render::lines_by_device_rule_flags(
++        false, false, false
++    ));
++    assert!(crate::render::lines_by_device_rule_flags(true, true, false));
++    assert!(crate::render::lines_by_device_rule_flags(true, false, true));
+ }
+ 
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
