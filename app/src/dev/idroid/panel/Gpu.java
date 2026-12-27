@@ -424,12 +424,15 @@ final class Gpu {
         }
 
         // A phone's adapter that bridges ordered attachment access gives the iOS
-        // compositor its blends: backboardd draws with the GPU too.
+        // compositor its blends: backboardd draws with the GPU too. Verified Maleoon 910
+        // driver 0x82a37851 also composites cleanly on both iPhone and iPad.
         Probe effectiveProbe(Device device, boolean appsOnly, File log, long from) {
-            boolean full = probe == Probe.APPS && adapt && device == Device.PHONE
-                    && !appsOnly
+            if (probe != Probe.APPS || !adapt || appsOnly) return probe;
+            boolean bridgedPhone = device == Device.PHONE
                     && says(log, from, "ordered attachment access bridged");
-            return full ? Probe.YES : probe;
+            boolean maleoon910 = (device == Device.PHONE || device == Device.PAD)
+                    && says(log, from, "verified Maleoon 910 driver 0x82a37851");
+            return (bridgedPhone || maleoon910) ? Probe.YES : probe;
         }
 
         List<String> command(String libs, File host, TurnipMode turnip) {

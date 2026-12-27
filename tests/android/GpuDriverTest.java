@@ -173,6 +173,17 @@ public class GpuDriverTest {
         if (adapter.effectiveProbe(Device.PAD, policy.appsOnly, log, 0) != Gpu.Probe.APPS
                 || adapter.effectiveProbe(Device.WATCH, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
             throw new AssertionError("adapter promotion is for phones");
+        // Verified Maleoon 910 driver 0x82a37851 promotes both phone and pad unless apps-only.
+        File m910Log = new File(home, "m910-probe.log");
+        Files.write(m910Log.toPath(),
+                Arrays.asList("vulkan_adapt: shaderInt64 reported: verified Maleoon 910 driver 0x82a37851 runs 64-bit integers it does not report"));
+        if (adapter.effectiveProbe(Device.PAD, false, m910Log, 0) != Gpu.Probe.YES
+                || adapter.effectiveProbe(Device.PHONE, false, m910Log, 0) != Gpu.Probe.YES)
+            throw new AssertionError("verified Maleoon 910 must enable full compositing on phone and pad");
+        if (adapter.effectiveProbe(Device.PAD, true, m910Log, 0) != Gpu.Probe.APPS
+                || adapter.effectiveProbe(Device.WATCH, false, m910Log, 0) != Gpu.Probe.APPS)
+            throw new AssertionError("verified Maleoon 910 must respect apps-only and exclude watch");
+        Files.delete(m910Log.toPath());
         Gpu.Attempt unadapted = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         if (unadapted.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
             throw new AssertionError("unadapted attempt must keep apps only");
