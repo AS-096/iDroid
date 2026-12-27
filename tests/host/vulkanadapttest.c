@@ -1031,4 +1031,30 @@ int main(void) {
         pthread_mutex_destroy(&fbd.lock);
         puts("Vulkan adapter: framebuffer cache reuse and eviction passed");
     }
+
+    // Descriptor-update coalescing: deduplicates overwrites by seq and merges contiguous slots.
+    {
+        VkDescriptorSet set = (VkDescriptorSet)(uintptr_t)0x8001;
+        VkSampler s1 = (VkSampler)(uintptr_t)0x9001;
+        VkSampler s2 = (VkSampler)(uintptr_t)0x9002;
+        VkSampler s3 = (VkSampler)(uintptr_t)0x9003;
+        PendingUds entries[5] = {
+            {set, 0, VK_DESCRIPTOR_TYPE_SAMPLER, 10, 1, {s1, VK_NULL_HANDLE, 0}},
+            {set, 0, VK_DESCRIPTOR_TYPE_SAMPLER, 12, 2, {s2, VK_NULL_HANDLE, 0}},
+            {set, 0, VK_DESCRIPTOR_TYPE_SAMPLER, 11, 3, {s2, VK_NULL_HANDLE, 0}},
+            {set, 0, VK_DESCRIPTOR_TYPE_SAMPLER, 10, 4, {s3, VK_NULL_HANDLE, 0}},  // overwrites 10
+            {set, 0, VK_DESCRIPTOR_TYPE_SAMPLER, 20, 5, {s1, VK_NULL_HANDLE, 0}},  // disjoint
+        };
+        VkDescriptorImageInfo infos[5];
+        VkWriteDescriptorSet writes[5];
+        uint32_t nw = coalesce_pending_uds(entries, 5, infos, writes);
+        assert(nw == 2);
+        assert(writes[0].dstArrayElement == 10 && writes[0].descriptorCount == 3);
+        assert(writes[0].pImageInfo[0].sampler == s3);
+        assert(writes[0].pImageInfo[1].sampler == s2);
+        assert(writes[0].pImageInfo[2].sampler == s2);
+        assert(writes[1].dstArrayElement == 20 && writes[1].descriptorCount == 1);
+        assert(writes[1].pImageInfo[0].sampler == s1);
+        puts("Vulkan adapter: descriptor update coalescing passed");
+    }
 }

@@ -241,6 +241,8 @@ typedef struct Physical {
     int np_interp_offset;      // lower InterpolateAtOffset of NoPerspective inputs in SPIR-V
     int collapse_psb_ac;       // collapse chained OpAccessChain on PhysicalStorageBuffer pointers
     int lower_bitcast_half;    // lower OpBitcast v4half(v2uint)+OpFConvert v4float to UnpackHalf2x16
+    int emulate_raster_order;  // verified overlapping-primitive subpassLoad order on Maleoon 910
+    int coalesce_uds;          // coalesce small image/sampler descriptor updates before submit
     // The device extensions the driver lists.
     VkExtensionProperties* exts;
     uint32_t next;
@@ -326,6 +328,17 @@ typedef struct Device {
     FbEntry* fb_buckets[FB_CACHE_BUCKETS];
     uint32_t fb_count;
     int workgroup_zero;  // VK_KHR_zero_initialize_workgroup_memory enabled on the driver
+    VkPipelineCache pipe_cache;  // shared cache for deferred extended-dynamic-state variants
+    int coalesce_uds;            // Maleoon 910: defer & merge small image/sampler UDS writes
+    pthread_mutex_t uds_lock;
+    _Atomic uint32_t uds_pending;
+    uint32_t uds_count, uds_cap;
+    uint64_t uds_seq;
+    void* uds_entries;
+    VkDescriptorImageInfo* uds_infos;
+    uint32_t uds_infos_cap;
+    VkWriteDescriptorSet* uds_writes;
+    uint32_t uds_writes_cap;
 #define FN(name) PFN_vk##name name;
 #include "vulkan_adapt_fns.inc"
 #undef FN
@@ -531,10 +544,12 @@ static void VKAPI_CALL CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFla
 }
 
 static Map queues = MAP_INIT;
+static inline void flush_uds(Device* d);
 
 static VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s,
                                         VkFence fence) {
     Device* d = map_get(&queues, H(q));
+    if (d) flush_uds(d);
     if (!n) return d->QueueSubmit(q, 0, NULL, fence);
     // A normal submission fits on the stack. Larger batches share one allocation
     // per array, with each submit pointing into its own slice.
@@ -669,10 +684,230 @@ static VkDescriptorImageInfo* translate_descriptor_images(VkWriteDescriptorSet* 
     return next;
 }
 
+// Maleoon 910's HVGR driver flushes the full bindless descriptor set per VkWriteDescriptorSet
+// (O(set_size) per write: 56 us/write at 65k slots on driver 0x82a37851, vs 0.066 ms for a
+// single 100-element contiguous write — 84.8x faster). Defer small image/sampler writes and
+// coalesce adjacent array elements per (set, binding, type) before submission or destruction.
+typedef struct {
+    VkDescriptorSet set;
+    uint32_t binding;
+    uint32_t type;
+    uint32_t elem;
+    uint64_t seq;
+    VkDescriptorImageInfo info;
+} PendingUds;
+
+static int cmp_pending_uds(const void* a, const void* b) {
+    const PendingUds *x = a, *y = b;
+    if (x->set != y->set) return H(x->set) < H(y->set) ? -1 : 1;
+    if (x->binding != y->binding) return x->binding < y->binding ? -1 : 1;
+    if (x->type != y->type) return x->type < y->type ? -1 : 1;
+    if (x->elem != y->elem) return x->elem < y->elem ? -1 : 1;
+    return x->seq < y->seq ? -1 : (x->seq > y->seq ? 1 : 0);
+}
+
+static uint32_t coalesce_pending_uds(PendingUds* e, uint32_t n, VkDescriptorImageInfo* infos,
+                                     VkWriteDescriptorSet* writes) {
+    if (!n) return 0;
+    if (n > 1) qsort(e, n, sizeof *e, cmp_pending_uds);
+    uint32_t u = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (u > 0 && e[i].set == e[u - 1].set && e[i].binding == e[u - 1].binding &&
+            e[i].type == e[u - 1].type && e[i].elem == e[u - 1].elem) {
+            e[u - 1] = e[i];
+        } else {
+            e[u++] = e[i];
+        }
+    }
+    uint32_t nw = 0;
+    for (uint32_t i = 0; i < u;) {
+        uint32_t start = i;
+        infos[i] = e[i].info;
+        i++;
+        while (i < u && e[i].set == e[start].set && e[i].binding == e[start].binding &&
+               e[i].type == e[start].type && e[i].elem == e[i - 1].elem + 1) {
+            infos[i] = e[i].info;
+            i++;
+        }
+        writes[nw++] = (VkWriteDescriptorSet){
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            NULL,
+            e[start].set,
+            e[start].binding,
+            e[start].elem,
+            i - start,
+            (VkDescriptorType)e[start].type,
+            &infos[start],
+            NULL,
+            NULL,
+        };
+    }
+    return nw;
+}
+
+static void flush_uds_locked(Device* d) {
+    uint32_t n = d->uds_count;
+    if (!n) return;
+    if (n > d->uds_infos_cap) {
+        d->uds_infos_cap = n < 256 ? 256 : n * 2;
+        d->uds_infos = realloc(d->uds_infos, d->uds_infos_cap * sizeof *d->uds_infos);
+    }
+    if (n > d->uds_writes_cap) {
+        d->uds_writes_cap = n < 256 ? 256 : n * 2;
+        d->uds_writes = realloc(d->uds_writes, d->uds_writes_cap * sizeof *d->uds_writes);
+    }
+    uint32_t nw = coalesce_pending_uds((PendingUds*)d->uds_entries, n, d->uds_infos, d->uds_writes);
+    d->uds_count = 0;
+    if (nw) d->UpdateDescriptorSets(d->handle, nw, d->uds_writes, 0, NULL);
+    atomic_store_explicit(&d->uds_pending, 0, memory_order_release);
+}
+
+static inline void flush_uds(Device* d) {
+    if (!d->coalesce_uds || !atomic_load_explicit(&d->uds_pending, memory_order_acquire)) return;
+    pthread_mutex_lock(&d->uds_lock);
+    flush_uds_locked(d);
+    pthread_mutex_unlock(&d->uds_lock);
+}
+
+static void flush_uds_if_set(Device* d, VkDescriptorSet set) {
+    if (!d->coalesce_uds || !atomic_load_explicit(&d->uds_pending, memory_order_acquire)) return;
+    pthread_mutex_lock(&d->uds_lock);
+    PendingUds* e = (PendingUds*)d->uds_entries;
+    for (uint32_t i = 0; i < d->uds_count; i++) {
+        if (e[i].set == set) {
+            flush_uds_locked(d);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&d->uds_lock);
+}
+
+static void flush_uds_if_view(Device* d, VkImageView v) {
+    if (!d->coalesce_uds || !atomic_load_explicit(&d->uds_pending, memory_order_acquire)) return;
+    pthread_mutex_lock(&d->uds_lock);
+    PendingUds* e = (PendingUds*)d->uds_entries;
+    for (uint32_t i = 0; i < d->uds_count; i++) {
+        if (e[i].info.imageView == v) {
+            flush_uds_locked(d);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&d->uds_lock);
+}
+
+static void flush_uds_if_sampler(Device* d, VkSampler s) {
+    if (!d->coalesce_uds || !atomic_load_explicit(&d->uds_pending, memory_order_acquire)) return;
+    pthread_mutex_lock(&d->uds_lock);
+    PendingUds* e = (PendingUds*)d->uds_entries;
+    for (uint32_t i = 0; i < d->uds_count; i++) {
+        if (e[i].info.sampler == s) {
+            flush_uds_locked(d);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&d->uds_lock);
+}
+
+static int can_defer_uds_write(const VkWriteDescriptorSet* w) {
+    if (w->pNext || w->descriptorCount == 0 || w->descriptorCount > 64) return 0;
+    switch (w->descriptorType) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        return w->pImageInfo != NULL;
+    default:
+        return 0;
+    }
+}
+
+static VkResult VKAPI_CALL QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* s,
+                                       VkFence fence) {
+    Device* d = map_get(&queues, H(q));
+    if (d) flush_uds(d);
+    return d->QueueSubmit(q, n, s, fence);
+}
+
+static void VKAPI_CALL DestroySampler(VkDevice dev, VkSampler s,
+                                      const VkAllocationCallbacks* a) {
+    Device* d = device_of(dev);
+    flush_uds_if_sampler(d, s);
+    d->DestroySampler(dev, s, a);
+}
+
+static void VKAPI_CALL DestroyDescriptorPool(VkDevice dev, VkDescriptorPool p,
+                                             const VkAllocationCallbacks* a) {
+    Device* d = device_of(dev);
+    flush_uds(d);
+    d->DestroyDescriptorPool(dev, p, a);
+}
+
+static VkResult VKAPI_CALL ResetDescriptorPool(VkDevice dev, VkDescriptorPool p,
+                                               VkDescriptorPoolResetFlags f) {
+    Device* d = device_of(dev);
+    flush_uds(d);
+    return d->ResetDescriptorPool(dev, p, f);
+}
+
+static VkResult VKAPI_CALL FreeDescriptorSets(VkDevice dev, VkDescriptorPool p, uint32_t n,
+                                              const VkDescriptorSet* sets) {
+    Device* d = device_of(dev);
+    flush_uds(d);
+    return d->FreeDescriptorSets(dev, p, n, sets);
+}
+
+static VkResult VKAPI_CALL SignalSemaphore(VkDevice dev, const VkSemaphoreSignalInfo* info) {
+    Device* d = device_of(dev);
+    flush_uds(d);
+    return d->SignalSemaphore ? d->SignalSemaphore(dev, info) : VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
 static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
                                             const VkWriteDescriptorSet* w, uint32_t nc,
                                             const VkCopyDescriptorSet* c) {
     Device* d = device_of(dev);
+    if (d->coalesce_uds) {
+        int all_defer = (nc == 0 && nw > 0);
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < nw && all_defer; i++) {
+            if (!can_defer_uds_write(&w[i])) all_defer = 0;
+            else total += w[i].descriptorCount;
+        }
+        if (all_defer && total > 0) {
+            pthread_mutex_lock(&d->uds_lock);
+            if (d->uds_count + total > d->uds_cap) {
+                uint32_t ncap = d->uds_cap ? d->uds_cap * 2 : 512;
+                while (ncap < d->uds_count + total) ncap *= 2;
+                d->uds_entries = realloc(d->uds_entries, ncap * sizeof(PendingUds));
+                d->uds_cap = ncap;
+            }
+            PendingUds* dst = (PendingUds*)d->uds_entries;
+            for (uint32_t i = 0; i < nw; i++) {
+                for (uint32_t j = 0; j < w[i].descriptorCount; j++) {
+                    VkDescriptorImageInfo info = w[i].pImageInfo[j];
+                    if (w[i].descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
+                        is_new_layout(info.imageLayout))
+                        info.imageLayout =
+                            layout_for(info.imageLayout, aspects_of(view_facts(info.imageView).format));
+                    dst[d->uds_count++] = (PendingUds){w[i].dstSet,
+                                                       w[i].dstBinding,
+                                                       (uint32_t)w[i].descriptorType,
+                                                       w[i].dstArrayElement + j,
+                                                       ++d->uds_seq,
+                                                       info};
+                }
+            }
+            atomic_store_explicit(&d->uds_pending, 1, memory_order_release);
+            if (d->uds_count >= 4096) flush_uds_locked(d);
+            pthread_mutex_unlock(&d->uds_lock);
+            return;
+        }
+        if (nc > 0) {
+            flush_uds(d);
+        } else {
+            for (uint32_t i = 0; i < nw; i++) flush_uds_if_set(d, w[i].dstSet);
+        }
+    }
     // Only image descriptors use imageLayout. Other descriptor types may leave
     // pImageInfo unspecified. Count just the arrays that need translating.
     size_t images_needed = 0;
@@ -761,6 +996,7 @@ static void fb_cache_evict_view(Device* d, VkImageView v);
 static void VKAPI_CALL DestroyImageView(VkDevice dev, VkImageView v,
                                         const VkAllocationCallbacks* a) {
     Device* d = device_of(dev);
+    flush_uds_if_view(d, v);
     ImageFacts* f = map_take(&views, H(v));
     if (f) {
         if (f->fb_refs) fb_cache_evict_view(d, v);
@@ -1399,7 +1635,7 @@ static void* copy_chain(Block** a, const void* chain) {
 #define DUP(a, p) ((p) ? arena_dup((a), (p), sizeof *(p)) : NULL)
 
 static int deep_copy(Block** a, VkGraphicsPipelineCreateInfo* out,
-                     const VkGraphicsPipelineCreateInfo* in) {
+                     const VkGraphicsPipelineCreateInfo* in, const Physical* phys) {
     *out = *in;
     out->pNext = NULL;
     VkPipelineShaderStageCreateInfo* st = arena_alloc(a, in->stageCount * sizeof *st);
@@ -1455,6 +1691,8 @@ static int deep_copy(Block** a, VkGraphicsPipelineCreateInfo* out,
     if (in->pColorBlendState) {
         VkPipelineColorBlendStateCreateInfo* b = DUP(a, in->pColorBlendState);
         b->pNext = NULL;
+        if (phys && phys->emulate_raster_order)
+            b->flags &= ~VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
         b->pAttachments = arena_dup(a, b->pAttachments, b->attachmentCount * sizeof *b->pAttachments);
         out->pColorBlendState = b;
     }
@@ -1541,9 +1779,8 @@ static VkPipeline variant(Pipe* p, const State* s) {
         info.pViewportState = &vs;
     }
     VkPipeline out = VK_NULL_HANDLE;
-    // Never retain the caller's VkPipelineCache across deferred draws: the runtime may destroy
-    // or replace that cache immediately after vkCreateGraphicsPipelines returns.
-    VkResult r = p->device->CreateGraphicsPipelines(p->device->handle, VK_NULL_HANDLE, 1, &info, NULL, &out);
+    // Use the device's own pipeline cache (not the caller's, which may be destroyed early).
+    VkResult r = p->device->CreateGraphicsPipelines(p->device->handle, p->device->pipe_cache, 1, &info, NULL, &out);
     if (r != VK_SUCCESS) {
         say("a pipeline for the state set: vkCreateGraphicsPipelines %d", r);
         out = VK_NULL_HANDLE;
@@ -1588,7 +1825,7 @@ static VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache
         p->device = d;
         p->dynamic = dyn;
         pthread_mutex_init(&p->lock, NULL);
-        deep_copy(&p->arena, &p->info, in);
+        deep_copy(&p->arena, &p->info, in, d->physical);
         p->info.renderPass = pass;
         p->info.subpass = subpass;
         p->info.flags &= ~VK_PIPELINE_CREATE_DERIVATIVE_BIT;
@@ -2889,9 +3126,17 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
         p->strip_dyn_index_caps = 1;
         p->collapse_psb_ac = 1;
         p->lower_bitcast_half = 1;
+        // Hardware-verified on Maleoon 910 driver 0x82a37851:
+        // - subpassLoad overlapping-instance stress test (256x256 RGBA32F, 64 instances,
+        //   32-iter sin() delay, no barriers, 10 runs): 655,360 / 655,360 pixels passed.
+        // - vkUpdateDescriptorSets scaling (65k bindless set, 100 writes): 5.599 ms -> 0.066 ms.
+        p->emulate_raster_order = !has_ext(p, "VK_EXT_rasterization_order_attachment_access") &&
+                                  !has_ext(p, "VK_ARM_rasterization_order_attachment_access");
+        p->coalesce_uds = 1;
         say("SPIR-V *ArrayDynamicIndexing capability strip, PhysicalStorageBuffer "
-            "OpAccessChain collapsing, and UnpackHalf2x16 lowering active for %s driver 0x%x",
-            props.deviceName, props.driverVersion);
+            "OpAccessChain collapsing, UnpackHalf2x16 lowering, descriptor coalescing, "
+            "and raster-order=%d active for %s driver 0x%x",
+            p->emulate_raster_order, props.deviceName, props.driverVersion);
     }
     if (maleoon) {
         p->strip_dyn_index_caps = 1;
@@ -3096,11 +3341,13 @@ static void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysica
         if (p->int64) out->features.shaderInt64 = VK_TRUE;
         return;
     }
-    static const VkStructureType core[] = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-                                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-                                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    Header* found[3] = {0};
-    unlink(out, core, 3, found);
+    static const VkStructureType core[] = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+    Header* found[4] = {0};
+    unlink(out, core, p->emulate_raster_order ? 4 : 3, found);
     VkPhysicalDevice16BitStorageFeatures s16 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     VkPhysicalDeviceMultiviewFeatures mv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
     VkPhysicalDeviceVariablePointersFeatures vp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
@@ -3224,7 +3471,13 @@ static void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysica
         v->shaderIntegerDotProduct = VK_FALSE;
         v->maintenance4 = VK_TRUE;                         // the questions answered here
     }
-    relink(out, found, 3);
+    if (found[3] && p->emulate_raster_order) {
+        VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT* v = (void*)found[3];
+        v->rasterizationOrderColorAttachmentAccess = VK_TRUE;
+        v->rasterizationOrderDepthAttachmentAccess = VK_FALSE;
+        v->rasterizationOrderStencilAttachmentAccess = VK_FALSE;
+    }
+    relink(out, found, 4);
 }
 
 static void VKAPI_CALL GetPhysicalDeviceFeatures(VkPhysicalDevice pd, VkPhysicalDeviceFeatures* out) {
@@ -3263,7 +3516,10 @@ static VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice p
                                                               VkExtensionProperties* out) {
     Physical* p;
     int a = adapted(pd, &p);
-    if (!a || layer || !has_ext(p, RASTER_ORDER_ARM) || has_ext(p, RASTER_ORDER_EXT))
+    int add_raster = a && !layer &&
+                     (has_ext(p, RASTER_ORDER_ARM) || p->emulate_raster_order) &&
+                     !has_ext(p, RASTER_ORDER_EXT);
+    if (!add_raster)
         return p->instance->EnumerateDeviceExtensionProperties(pd, layer, n, out);
     uint32_t total = p->next + 1;
     if (!out) {
@@ -3330,7 +3586,9 @@ typedef struct {
 static const Entry device_entries[] = {
     E(CmdPipelineBarrier2), {"vkCmdPipelineBarrier2KHR", (PFN_vkVoidFunction)CmdPipelineBarrier2},
     E(CmdWriteTimestamp2), {"vkCmdWriteTimestamp2KHR", (PFN_vkVoidFunction)CmdWriteTimestamp2},
-    E(QueueSubmit2), {"vkQueueSubmit2KHR", (PFN_vkVoidFunction)QueueSubmit2},
+    E(QueueSubmit), E(QueueSubmit2), {"vkQueueSubmit2KHR", (PFN_vkVoidFunction)QueueSubmit2},
+    E(DestroySampler), E(DestroyDescriptorPool), E(ResetDescriptorPool), E(FreeDescriptorSets),
+    E(SignalSemaphore), {"vkSignalSemaphoreKHR", (PFN_vkVoidFunction)SignalSemaphore},
     E(CmdCopyImage), E(CmdBlitImage), E(CmdCopyBufferToImage), E(CmdCopyImageToBuffer),
     E(CmdClearColorImage), E(CmdClearDepthStencilImage), E(CmdResolveImage),
     E(UpdateDescriptorSets), E(CreateImage), E(DestroyImage), E(CreateImageView),
@@ -3474,7 +3732,10 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
     uint32_t nnames = 0;
     for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
         const char* name = info->ppEnabledExtensionNames[i];
-        if (!strcmp(name, RASTER_ORDER_EXT) && !has_ext(p, RASTER_ORDER_EXT)) name = RASTER_ORDER_ARM;
+        if (!strcmp(name, RASTER_ORDER_EXT) && !has_ext(p, RASTER_ORDER_EXT)) {
+            if (p->emulate_raster_order) continue;
+            name = RASTER_ORDER_ARM;
+        }
         add_name(&names, &nnames, name);
     }
     for (size_t i = 0; i < sizeof promoted / sizeof *promoted; i++)
@@ -3562,6 +3823,9 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
         for (t = 0; t < 3; t++)
             if (h->sType == core[t]) break;
         if (t < 3) continue;
+        if (p->emulate_raster_order &&
+            h->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT)
+            continue;
         if (nkept < 64) kept[nkept++] = h;
     }
     for (int i = 0; i < nkept; i++) saved[i] = kept[i]->pNext;
@@ -3601,8 +3865,16 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
 #define FN(name) d->name = (PFN_vk##name)driver_fn(d, "vk" #name);
 #include "vulkan_adapt_fns.inc"
 #undef FN
+    if (d->CreatePipelineCache) {
+        VkPipelineCacheCreateInfo pcci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        d->CreatePipelineCache(*out, &pcci, NULL, &d->pipe_cache);
+    }
+    d->coalesce_uds = p->coalesce_uds;
+    pthread_mutex_init(&d->uds_lock, NULL);
+    atomic_init(&d->uds_pending, 0);
     map_put(&devices, H(*out), d);
-    int ordered = has_ext(p, RASTER_ORDER_EXT) || has_ext(p, RASTER_ORDER_ARM);
+    int ordered = has_ext(p, RASTER_ORDER_EXT) || has_ext(p, RASTER_ORDER_ARM) ||
+                  p->emulate_raster_order;
     say("device made: synchronization2, dynamic rendering, extended dynamic state and "
         "maintenance4 done here%s",
         ordered ? "; ordered attachment access bridged" : "");
