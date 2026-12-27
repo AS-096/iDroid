@@ -3127,16 +3127,16 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
         p->collapse_psb_ac = 1;
         p->lower_bitcast_half = 1;
         // Hardware-verified on Maleoon 910 driver 0x82a37851:
-        // - subpassLoad overlapping-instance stress test (256x256 RGBA32F, 64 instances,
-        //   32-iter sin() delay, no barriers, 10 runs): 655,360 / 655,360 pixels passed.
         // - vkUpdateDescriptorSets scaling (65k bindless set, 100 writes): 5.599 ms -> 0.066 ms.
-        p->emulate_raster_order = !has_ext(p, "VK_EXT_rasterization_order_attachment_access") &&
-                                  !has_ext(p, "VK_ARM_rasterization_order_attachment_access");
+        // - Keep emulate_raster_order off: although a single-pipeline subpassLoad probe passed,
+        //   claiming VK_EXT_rasterization_order_attachment_access without driver support froze
+        //   iPhone iOS backboardd at the Home Screen and amplified HVGR CQ overflows on macOS.
+        p->emulate_raster_order = 0;
         p->coalesce_uds = 1;
         say("SPIR-V *ArrayDynamicIndexing capability strip, PhysicalStorageBuffer "
-            "OpAccessChain collapsing, UnpackHalf2x16 lowering, descriptor coalescing, "
-            "and raster-order=%d active for %s driver 0x%x",
-            p->emulate_raster_order, props.deviceName, props.driverVersion);
+            "OpAccessChain collapsing, UnpackHalf2x16 lowering, and descriptor coalescing "
+            "active for %s driver 0x%x",
+            props.deviceName, props.driverVersion);
     }
     if (maleoon) {
         p->strip_dyn_index_caps = 1;
